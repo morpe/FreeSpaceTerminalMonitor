@@ -1,0 +1,119 @@
+#!/bin/bash
+# Script: free-json
+# Descrizione: come "free", ma stampa JSON invece del report colorato.
+# Non modifica "free": stesse esclusioni, stessa metrica (df -k, GB binari),
+# stessa soglia del 15%. I volumi APFS dello stesso contenitore condividono
+# lo spazio libero: vengono emessi in un'unica voce "VolA+VolB".
+#
+# Output:
+#   {
+#     "threshold_percentage": 15,
+#     "volumes": [
+#       { "volume": "...", "total_gb": 1209.88, "free_gb": 287.06,
+#         "free_percentage": 23.00, "threshold_gb": 181.48, "critical": false }
+#     ]
+#   }
+
+free_threshold_percentage=15
+
+json_string() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\t'/\\t}
+    printf '"%s"' "$s"
+}
+
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+
+seen_containers=""
+for vol in /Volumes/*; do
+    volname=$(basename "$vol")
+
+    # Escludi volumi (stessa lista di "free")
+    if [[ "$volname" == "ProNTFSDrive" || "$volname" == "XX - Data" ]]; then
+        continue
+    fi
+
+    [ -d "$vol" ] || continue
+
+    # Ottieni device e valori in KB da df
+    read -r dev total_bytes free_bytes <<< $(df -k "$vol" | awk 'NR==2 {print $1, $2, $4}')
+    [ -n "$total_bytes" ] || continue
+
+    # Solo i volumi APFS dello stesso contenitore condividono lo spazio libero
+    mnt=$(mount | grep -F " on $vol (" | head -1)
+    fstype=${mnt#* on "$vol" (}
+    fstype=${fstype%%,*}
+    if [ "$fstype" = "apfs" ]; then
+        container=$(diskutil info "$vol" 2>/dev/null | awk -F': *' '/APFS Container:/ {print $2; exit}')
+        [ -n "$container" ] || container=${dev%%s[0-9]*}
+        part=$(printf '%s' "$dev" | sed -E 's/^.*s([0-9]+)$/\1/')
+        [[ "$part" =~ ^[0-9]+$ ]] || part=0
+    else
+        # filesystem con spazio proprio: ogni volume è una voce a sé
+        container="fs:$vol"
+        part=0
+    fi
+
+    # Ordine di prima comparsa del contenitore (per l'ordine di output)
+    order=$(printf '%s\n' "$seen_containers" | grep -n -xF -- "$container" | head -1 | cut -d: -f1)
+    if [ -z "$order" ]; then
+        seen_containers="${seen_containers}${container}"$'\n'
+        order=$(printf '%s\n' "$seen_containers" | grep -c .)
+    fi
+
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$order" "$container" "$part" "$volname" "$total_bytes" "$free_bytes" >> "$tmp"
+done
+
+printf '{"threshold_percentage":%s,"volumes":[' "$free_threshold_percentage"
+first=1
+
+while IFS=$'\t' read -r _order volname total_bytes free_bytes; do
+    total_gb=$(echo "scale=2; $total_bytes / 1024 / 1024" | bc)
+    free_gb=$(echo "scale=2; $free_bytes / 1024 / 1024" | bc)
+
+    if (( $(echo "$total_gb > 0" | bc -l) )); then
+        free_percentage=$(echo "scale=2; 100 * $free_bytes / $total_bytes" | bc)
+    else
+        free_percentage="0.00"
+    fi
+
+    threshold_gb=$(echo "scale=2; $total_gb * $free_threshold_percentage / 100" | bc)
+
+    if (( $(echo "$free_gb < $threshold_gb" | bc -l) )); then
+        critical="true"
+    else
+        critical="false"
+    fi
+
+    [ $first -eq 1 ] || printf ','
+    first=0
+
+    printf '{"volume":%s,"total_gb":%s,"free_gb":%s,"free_percentage":%s,"threshold_gb":%s,"critical":%s}' \
+        "$(json_string "$volname")" "$total_gb" "$free_gb" "$free_percentage" "$threshold_gb" "$critical"
+done < <(sort -t "$(printf '\t')" -k1,1n -k3,3n "$tmp" | awk -F'\t' '
+    {
+        key = $1 FS $2
+        if (!(key in seen)) {
+            seen[key] = 1
+            order[++n] = key
+            firstorder[key] = $1
+            names[key] = $4
+            total[key] = $5
+            free[key] = $6
+        } else {
+            names[key] = names[key] "+" $4
+        }
+    }
+    END {
+        for (i = 1; i <= n; i++) {
+            k = order[i]
+            print firstorder[k], names[k], total[k], free[k]
+        }
+    }' OFS='\t')
+
+printf ']}\n'
